@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kamera Absensi PPTSB</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; padding:24px; background:#f5f6f8; font:15px/1.5 system-ui,Arial,sans-serif; color:#18212b }
+main { max-width:680px; margin:auto; background:white; border:1px solid #e1e4e8; padding:20px; border-radius:14px }
+h1 { margin:0; font-size:20px }
+#guest { margin:4px 0 16px; color:#56616e; font-weight:500 }
+video,img { width:100%; aspect-ratio:4/3; max-height:55vh; object-fit:contain; display:block; background:#111827; border-radius:10px }
+[hidden] { display:none!important }
+.actions { display:flex; gap:10px; margin-top:16px }
+button { flex:1; cursor:pointer; font:600 15px system-ui; padding:14px; border:0; border-radius:8px; color:#fff; background:#b91c1c }
+#capture { background:#e7eaf0; color:#18212b }
+button:disabled { opacity:.4; cursor:default }
+#status { min-height:30px; margin:12px 0 0; overflow-wrap:anywhere }
+#status.error { color:#b91c1c }
+#status.success { color:#166534 }
+</style>
+</head>
+<body>
+<main>
+<h1>Kamera Absensi PPTSB</h1>
+<p id="guest">Menghubungkan ke Google Sheets...</p>
+<video id="video" autoplay muted playsinline></video>
+<img id="preview" alt="Foto kehadiran" hidden>
+<div class="actions">
+  <button id="capture" disabled>Ambil Foto</button>
+  <button id="save" disabled>Simpan Foto</button>
+</div>
+<p id="status" role="status">Menunggu koneksi...</p>
+</main>
+<script>
+"use strict";
+const params = new URLSearchParams(location.hash.slice(1));
+const token = params.get("token");
+const parentOrigin = params.get("origin");
+const openerWindow = window.opener;
+const video = document.getElementById("video");
+const preview = document.getElementById("preview");
+const capture = document.getElementById("capture");
+const save = document.getElementById("save");
+const status = document.getElementById("status");
+let stream = null;
+let imageBase64 = "";
+let starting = false;
+let started = false;
+let saving = false;
+let complete = false;
+let readyTimer;
+let openerTimer;
+let connectionTimeout;
+
+function setStatus(message, kind) {
+  status.textContent = message;
+  status.className = kind || "";
+}
+
+function stopCamera() {
+  if (stream) stream.getTracks().forEach(track => track.stop());
+  stream = null;
+  video.srcObject = null;
+  capture.disabled = true;
+}
+
+function validOrigin(value) {
+  try {
+    const parsed = new URL(value);
+    return parsed.origin === value && parsed.protocol === "https:" &&
+      (parsed.hostname === "script.google.com" ||
+       parsed.hostname === "docs.google.com" ||
+       parsed.hostname.endsWith(".googleusercontent.com"));
+  } catch (_) { return false; }
+}
+
+function send(type, extra) {
+  if (openerWindow && !openerWindow.closed && validOrigin(parentOrigin)) {
+    openerWindow.postMessage(Object.assign({ type, token }, extra || {}), parentOrigin);
+  }
+}
+
+async function startCamera() {
+  if (starting || complete || saving) return;
+  starting = true;
+  imageBase64 = "";
+  save.disabled = true;
+  video.hidden = false;
+  preview.hidden = true;
+  setStatus("Meminta izin kamera. Klik Izinkan jika diminta browser.");
+  capture.disabled = true;
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Akses kamera tidak tersedia pada browser ini.");
+    }
+    const newStream = await navigator.mediaDevices.getUserMedia({
+      audio: false, video: { facingMode: { ideal: "user" }, width: { ideal: 1280 }, height: { ideal: 960 } }
+    });
+    if (complete || openerWindow.closed) {
+      newStream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    stream = newStream;
+    video.srcObject = stream;
+    await video.play();
+    video.hidden = false;
+    preview.hidden = true;
+    capture.textContent = "Ambil Foto";
+    capture.disabled = false;
+    setStatus("Kamera aktif. Klik Ambil Foto.");
+  } catch (error) {
+    stopCamera();
+    capture.textContent = "Coba Kamera Lagi";
+    capture.disabled = false;
+    setStatus("Kamera gagal dibuka: " + (error.message || error.name) +
+      ". Periksa izin kamera browser dan Windows.", "error");
+  } finally {
+    starting = false;
+  }
+}
+
+capture.addEventListener("click", async () => {
+  if (saving || complete || starting) return;
+  if (!stream) { await startCamera(); return; }
+  try {
+    if (!video.videoWidth || !video.videoHeight) throw new Error("Kamera belum siap.");
+    const scale = Math.min(1, 1000 / Math.max(video.videoWidth, video.videoHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    imageBase64 = canvas.toDataURL("image/jpeg", .85);
+    if (imageBase64.length > 2796200) throw new Error("Foto terlalu besar. Ambil ulang.");
+    preview.src = imageBase64;
+    preview.hidden = false;
+    video.hidden = true;
+    stopCamera();
+    capture.textContent = "Foto Ulang";
+    capture.disabled = false;
+    save.disabled = false;
+    setStatus("Foto siap. Klik Simpan Foto.");
+  } catch (error) {
+    imageBase64 = "";
+    save.disabled = true;
+    setStatus(error.message, "error");
+  }
+});
+
+save.addEventListener("click", () => {
+  if (!started || !imageBase64 || saving || complete) return;
+  if (!openerWindow || openerWindow.closed) {
+    setStatus("Koneksi Google Sheets terputus. Buka kembali kamera melalui SAVE.", "error");
+    return;
+  }
+  stopCamera();
+  saving = true;
+  save.disabled = true;
+  capture.disabled = true;
+  setStatus("Menyimpan foto ke LOG_KEDATANGAN...");
+  send("SAVE", { imageBase64 });
+});
+
+window.addEventListener("message", event => {
+  if (event.source !== openerWindow || event.origin !== parentOrigin) return;
+  const message = event.data;
+  if (!message || message.token !== token) return;
+  if (message.type === "START" && !started) {
+    started = true;
+    clearInterval(readyTimer);
+    clearTimeout(connectionTimeout);
+    document.getElementById("guest").textContent = String(message.nama || "Tamu") +
+      " | Baris " + String(message.row);
+    startCamera();
+  } else if (message.type === "SUCCESS" && saving) {
+    complete = true;
+    saving = false;
+    imageBase64 = "";
+    setStatus("Foto berhasil disimpan di baris " + message.row + ".", "success");
+    setTimeout(() => window.close(), 1200);
+  } else if (message.type === "ERROR" && saving) {
+    saving = false;
+    capture.disabled = false;
+    save.disabled = !imageBase64;
+    setStatus("Gagal menyimpan: " + message.message, "error");
+  }
+});
+
+if (openerWindow && validOrigin(parentOrigin) && /^[0-9a-f-]{36}$/i.test(token || "")) {
+  send("READY");
+  readyTimer = setInterval(() => send("READY"), 700);
+  connectionTimeout = setTimeout(() => {
+    if (!started) {
+      clearInterval(readyTimer);
+      setStatus("Tidak terhubung ke Google Sheets. Tutup jendela ini dan buka kembali dari SAVE.", "error");
+    }
+  }, 15000);
+  openerTimer = setInterval(() => {
+    if (!openerWindow.closed || complete) return;
+    stopCamera();
+    clearInterval(readyTimer);
+    clearInterval(openerTimer);
+    clearTimeout(connectionTimeout);
+    save.disabled = true;
+    capture.disabled = true;
+    saving = false;
+    setStatus("Dialog Google Sheets sudah ditutup. Buka kembali dari SAVE.", "error");
+  }, 1000);
+} else {
+  setStatus("Buka halaman kamera dari tombol SAVE di Google Sheets.", "error");
+}
+window.addEventListener("pagehide", stopCamera);
+</script>
+</body>
+</html>
