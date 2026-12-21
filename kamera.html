@@ -14,7 +14,7 @@ video,img { width:100%; aspect-ratio:4/3; max-height:55vh; object-fit:contain; d
 [hidden] { display:none!important }
 .actions { display:flex; gap:10px; margin-top:16px }
 button { flex:1; cursor:pointer; font:600 15px system-ui; padding:14px; border:0; border-radius:8px; color:#fff; background:#b91c1c }
-#capture { background:#e7eaf0; color:#18212b }
+#capture { background:#b91c1c; color:#fff }
 button:disabled { opacity:.4; cursor:default }
 #status { min-height:30px; margin:12px 0 0; overflow-wrap:anywhere }
 #status.error { color:#b91c1c }
@@ -29,7 +29,6 @@ button:disabled { opacity:.4; cursor:default }
 <img id="preview" alt="Foto kehadiran" hidden>
 <div class="actions">
   <button id="capture" disabled>Ambil Foto</button>
-  <button id="save" disabled>Simpan Foto</button>
 </div>
 <p id="status" role="status">Menunggu koneksi...</p>
 </main>
@@ -42,7 +41,6 @@ const openerWindow = window.opener;
 const video = document.getElementById("video");
 const preview = document.getElementById("preview");
 const capture = document.getElementById("capture");
-const save = document.getElementById("save");
 const status = document.getElementById("status");
 let stream = null;
 let imageBase64 = "";
@@ -86,7 +84,6 @@ async function startCamera() {
   if (starting || complete || saving) return;
   starting = true;
   imageBase64 = "";
-  save.disabled = true;
   video.hidden = false;
   preview.hidden = true;
   setStatus("Meminta izin kamera. Klik Izinkan jika diminta browser.");
@@ -109,7 +106,7 @@ async function startCamera() {
     preview.hidden = true;
     capture.textContent = "Ambil Foto";
     capture.disabled = false;
-    setStatus("Kamera aktif. Klik Ambil Foto.");
+    setStatus("Kamera aktif. Klik Ambil Foto untuk langsung menyimpan.");
   } catch (error) {
     stopCamera();
     capture.textContent = "Coba Kamera Lagi";
@@ -121,9 +118,41 @@ async function startCamera() {
   }
 }
 
+// Satu tombol untuk pengambilan sekaligus penyimpanan foto.
+function simpanFotoOtomatis() {
+  if (!started || !imageBase64 || saving || complete) return;
+  if (!openerWindow || openerWindow.closed) {
+    stopCamera();
+    capture.disabled = true;
+    setStatus("Koneksi Google Sheets terputus. Buka kembali kamera melalui SAVE.", "error");
+    return;
+  }
+
+  saving = true;
+  stopCamera();
+  capture.disabled = true;
+  capture.textContent = "Menyimpan...";
+  setStatus("Menyimpan foto ke LOG_KEDATANGAN...");
+  try {
+    send("SAVE", { imageBase64 });
+  } catch (error) {
+    saving = false;
+    capture.disabled = false;
+    capture.textContent = "Coba Lagi";
+    setStatus("Gagal mengirim foto: " + error.message, "error");
+  }
+}
+
 capture.addEventListener("click", async () => {
-  if (saving || complete || starting) return;
+  if (saving || complete || starting || !started) return;
+
+  // Jika penyimpanan gagal, tombol yang sama dapat mengirim ulang foto.
+  if (imageBase64 && !stream) {
+    simpanFotoOtomatis();
+    return;
+  }
   if (!stream) { await startCamera(); return; }
+
   try {
     if (!video.videoWidth || !video.videoHeight) throw new Error("Kamera belum siap.");
     const scale = Math.min(1, 1000 / Math.max(video.videoWidth, video.videoHeight));
@@ -132,35 +161,20 @@ capture.addEventListener("click", async () => {
     canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
     const ctx = canvas.getContext("2d");
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    imageBase64 = canvas.toDataURL("image/jpeg", .85);
-    if (imageBase64.length > 2796200) throw new Error("Foto terlalu besar. Ambil ulang.");
+    const foto = canvas.toDataURL("image/jpeg", .85);
+    if (foto.length > 2796200) throw new Error("Foto terlalu besar. Ambil ulang.");
+    imageBase64 = foto;
     preview.src = imageBase64;
     preview.hidden = false;
     video.hidden = true;
-    stopCamera();
-    capture.textContent = "Foto Ulang";
-    capture.disabled = false;
-    save.disabled = false;
-    setStatus("Foto siap. Klik Simpan Foto.");
+
+    // Setelah foto diambil, langsung kirim ke Apps Script.
+    // Tidak ada tombol Simpan Foto terpisah.
+    simpanFotoOtomatis();
   } catch (error) {
     imageBase64 = "";
-    save.disabled = true;
     setStatus(error.message, "error");
   }
-});
-
-save.addEventListener("click", () => {
-  if (!started || !imageBase64 || saving || complete) return;
-  if (!openerWindow || openerWindow.closed) {
-    setStatus("Koneksi Google Sheets terputus. Buka kembali kamera melalui SAVE.", "error");
-    return;
-  }
-  stopCamera();
-  saving = true;
-  save.disabled = true;
-  capture.disabled = true;
-  setStatus("Menyimpan foto ke LOG_KEDATANGAN...");
-  send("SAVE", { imageBase64 });
 });
 
 window.addEventListener("message", event => {
@@ -178,12 +192,14 @@ window.addEventListener("message", event => {
     complete = true;
     saving = false;
     imageBase64 = "";
+    capture.textContent = "Berhasil";
+    capture.disabled = true;
     setStatus("Foto berhasil disimpan di baris " + message.row + ".", "success");
     setTimeout(() => window.close(), 1200);
   } else if (message.type === "ERROR" && saving) {
     saving = false;
     capture.disabled = false;
-    save.disabled = !imageBase64;
+    capture.textContent = "Coba Lagi";
     setStatus("Gagal menyimpan: " + message.message, "error");
   }
 });
@@ -203,7 +219,6 @@ if (openerWindow && validOrigin(parentOrigin) && /^[0-9a-f-]{36}$/i.test(token |
     clearInterval(readyTimer);
     clearInterval(openerTimer);
     clearTimeout(connectionTimeout);
-    save.disabled = true;
     capture.disabled = true;
     saving = false;
     setStatus("Dialog Google Sheets sudah ditutup. Buka kembali dari SAVE.", "error");
